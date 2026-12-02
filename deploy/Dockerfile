@@ -18,7 +18,14 @@ ARG WEIGHTS_SHA256
 COPY --from=weights rfdetr_pid.pth /opt/models/rfdetr_pid.pth
 RUN test -n "$WEIGHTS_SHA256" && echo "$WEIGHTS_SHA256  /opt/models/rfdetr_pid.pth" | sha256sum -c -
 
-COPY batch/tag_pipeline.py batch/pdfrender.py deploy/handler.py ${LAMBDA_TASK_ROOT}/
+COPY batch/tag_pipeline.py batch/pdfrender.py batch/pdftext.py deploy/handler.py ${LAMBDA_TASK_ROOT}/
+# the graph mode: linkbench's graph step and descgen's readings (graph_build + graph_enrich), not the bench
+COPY linkbench/__init__.py linkbench/graph_build.py linkbench/graph_enrich.py linkbench/vector.py \
+     linkbench/schema.py linkbench/client_gt.py ${LAMBDA_TASK_ROOT}/linkbench/
+COPY descgen/__init__.py descgen/sheet.py descgen/plant.py descgen/lines.py descgen/trace.py descgen/onpipe.py \
+     descgen/auxsys.py descgen/describe.py descgen/rules.py descgen/style.py descgen/text.py descgen/vocab_cfihos.py \
+     ${LAMBDA_TASK_ROOT}/descgen/
+COPY descgen_lab/__init__.py descgen_lab/equip_register.py ${LAMBDA_TASK_ROOT}/descgen_lab/
 
 # every model file is fetched now, into the image; at run time the filesystem is read-only except /tmp
 ENV HF_HOME=/opt/cache/hf TORCH_HOME=/opt/cache/torch XDG_CACHE_HOME=/opt/cache MPLCONFIGDIR=/tmp/mpl \

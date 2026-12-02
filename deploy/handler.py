@@ -504,11 +504,23 @@ def run_prepare(req):
         pick_rotation(rotation, "rotation")
     OP, HP, VP = params(req, "orientation", ORIENT_DEFAULTS), params(req, "hough", HOUGH_DEFAULTS), params(req, "viewer", VIEWER_DEFAULTS)
     want_md5 = pick(req, "render_md5", False, bool)
+    want_text = pick(req, "text_layer", False, bool)
     lap("read_pdf")
+    if want_text:                                   # the page's own text, as linkbench.notes reads it
+        import pypdfium2 as pdfium
+        from pdfrender import PDFIUM_LOCK
+        with PDFIUM_LOCK:
+            doc = pdfium.PdfDocument(data)
+            try:
+                text_layer = doc[page].get_textpage().get_text_range()
+            finally:
+                doc.close()
 
     img = render_page(data, page, dpi)
     del data
     out = dict(render_md5=hashlib.md5(img.tobytes()).hexdigest()) if want_md5 else {}
+    if want_text:
+        out["text_layer"] = text_layer
     lap("render")
     if rotation is None:
         lines, scores, rotation = orientation(img, OP)
@@ -554,11 +566,190 @@ def run_prepare_api(req):
 PREPARE_MODES = ("pages", "prepare")
 
 
+# ---------- graph: the sheet graph (linkbench graph_build) with descgen's readings (graph_enrich) ----------
+# The caller sends what the pipeline's bench would load (OCR fragments, bubbles, RF-DETR symbols, the equipment
+# register); the PDF's own text is merged in here, where the PDF is. Every list may come inline or as <field>_s3 (a
+# JSON object in the input location), since a function URL request is capped at 6 MB.
+LINES_FROM = ("auto", "vector", "raster")
+MAX_CROPS = 200
+CROP_SCALE = (0.01, 8.0)
+
+
+def _listing(req, key, kind):
+    if key + "_s3" in req:
+        got = json.loads(read_bytes(req[key + "_s3"], key + "_s3"))
+    else:
+        got = req.get(key, kind())
+    if not isinstance(got, kind):
+        raise BadRequest(f"{key} must be a{'n object' if kind is dict else ' list'}")
+    return got
+
+
+def _box(v, key):
+    if not (isinstance(v, list) and len(v) == 4 and all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                                                         for x in v) and v[0] <= v[2] and v[1] <= v[3]):
+        raise BadRequest(f"{key} must be [x0, y0, x1, y1] with x0 <= x1 and y0 <= y1")
+    return [float(x) for x in v]
+
+
+def is_raster(pdf_path, page):
+    """batch/survey_pdfs.py's page kind (raster or raster+text), read with pypdfium2: fewer than 500 vector paths,
+    and embedded images covering half the page or a real text layer (>= 500 characters, >= 50 words)."""
+    import pypdfium2 as pdfium
+    import pypdfium2.raw as pdfium_c
+    from pdfrender import PDFIUM_LOCK
+
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(pdf_path)
+        try:
+            pg = doc[page]
+            W, H = pg.get_size()
+            paths, cover = 0, 0.0
+            for o in pg.get_objects(max_depth=16):
+                if o.type == pdfium_c.FPDF_PAGEOBJ_PATH:
+                    paths += 1
+                elif o.type == pdfium_c.FPDF_PAGEOBJ_IMAGE:
+                    x0, y0, x1, y1 = o.get_bounds()
+                    cover += max(0, min(x1, W) - max(x0, 0)) * max(0, min(y1, H) - max(y0, 0))
+            text = pg.get_textpage().get_text_range()
+        finally:
+            doc.close()
+    has_text = len(text) >= 500 and len(text.split()) >= 50
+    return paths < 500 and (cover / (W * H) >= 0.5 or has_text)
+
+
+def run_graph(req):
+    tm, t = {}, time.time()
+
+    def lap(name):
+        nonlocal t
+        now = time.time(); tm[name] = round((now - t) * 1000); t = now
+
+    import tempfile
+
+    from descgen import plant as descgen_plant
+    from descgen.sheet import Sheet
+    from descgen_lab import equip_register as ER
+    from linkbench import graph_build as GB
+    from linkbench import graph_enrich as GE
+    from pdftext import exact_frags, merge
+
+    data, n = load_pdf(req)
+    page = req.get("page")
+    if not isinstance(page, int) or isinstance(page, bool) or not 0 <= page < n:
+        raise BadRequest(f"page must be a page index 0-{n - 1}")
+    rotation = pick_rotation(req.get("rotation", 0), "rotation")
+    stem = req.get("out_key")
+    if not isinstance(stem, str) or not stem or stem.endswith("/"):
+        raise BadRequest("out_key is required (a key stem; .graph.json is added)")
+    sheet_name = pick(req, "sheet", "sheet", str)
+    lines_from = req.get("lines_from", "auto")
+    if lines_from not in LINES_FROM:
+        raise BadRequest(f"lines_from must be one of {LINES_FROM}")
+    do_enrich = pick(req, "enrich", True, bool)
+    frags = [dict(text=f["text"], bbox=f.get("bbox")) for f in _listing(req, "frags", list)
+             if isinstance(f, dict) and isinstance(f.get("text"), str)]
+    bubbles = _listing(req, "bubbles", dict)
+    symbols = _listing(req, "symbols", list)
+    for f in frags:
+        _box(f["bbox"], "frags[].bbox")              # checked, passed on as given (the bench's own numbers)
+    for b in bubbles.values():
+        _box(b, "bubbles")
+    for d in symbols:
+        if not isinstance(d, dict) or not {"bbox", "conf", "cls", "group"} <= set(d):
+            raise BadRequest("symbols[] must have bbox, conf, cls and group")
+        _box(d["bbox"], "symbols[].bbox")
+    register = _listing(req, "register", list)
+    for e in register:
+        if not isinstance(e, dict) or not isinstance(e.get("box"), list) or len(e["box"]) != 4:
+            raise BadRequest("register[] must have a box [x0, y0, x1, y1]")
+    img = load_image(req.get("image_s3"))
+    lap("read")
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf") as pdf:     # the PDF readers take a path
+        pdf.write(data); pdf.flush(); del data
+        raster = is_raster(pdf.name, page) if lines_from == "auto" else lines_from == "raster"
+        exact, _src = exact_frags(pdf.name, page, rotation)
+        text = merge(exact, frags) if exact else frags
+        lap("exact_text")
+        descgen_plant.SHARED.clear()                            # a cross-sheet register; the pipeline's graph step leaves it empty
+        Sheet.TEXT_REPAIR, Sheet._ocr = True, ocr_engine(True)
+        inp = GB.inputs_from(sheet_name, img, text, bubbles, symbols, register, pdf.name, page, rotation)
+        lap("sheet")
+        g = GB.graph_of(inp, raster)
+        lap("runs")
+    if do_enrich:
+        ER.inject(inp["sheet"].plant, register)
+        GE.enrich(g, inp["sheet"], bubbles)
+        lap("enrich")
+    g["text"] = [dict(text=f["text"], bbox=[round(v) for v in f["bbox"]]) for f in text]
+    body = json.dumps(GE._js(g)).encode()
+    graph_s3 = write_bytes(stem, "graph.json", body, "application/json")
+    lap("upload")
+    info = g["info"]
+    del g, inp, img
+    gc.collect()
+    return dict(graph_s3=graph_s3, lines_from="raster" if raster else "vector", text_source=info.get("text_source"),
+                bytes=len(body), info={k: v for k, v in info.items() if isinstance(v, (int, float, str, dict))},
+                build=BUILD, timing_ms=tm)
+
+
+def run_crops(req):
+    """Cuts of the page as the pipeline's readers make them (stream_read / place_read calls_for): grey, crop to the
+    rounded box, resize by the caller's scale with LANCZOS; one PNG per crop at <out_key>/<id>.png."""
+    import re
+
+    t0 = time.time()
+    stem = req.get("out_key")
+    if not isinstance(stem, str) or not stem or stem.endswith("/"):
+        raise BadRequest("out_key is required (a key stem; /<id>.png is added per crop)")
+    crops = req.get("crops")
+    if not isinstance(crops, list) or not 1 <= len(crops) <= MAX_CROPS:
+        raise BadRequest(f"crops must be a list of 1-{MAX_CROPS} crops")
+    ids = set()
+    for c in crops:
+        if not isinstance(c, dict) or not isinstance(c.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", c["id"]):
+            raise BadRequest("crops[].id must be 1-64 letters, digits, _ or -")
+        if c["id"] in ids:
+            raise BadRequest("crops[].id must be distinct")
+        ids.add(c["id"])
+        _box(c.get("box"), "crops[].box")
+        pick(c, "scale", None, float, *CROP_SCALE)
+    gray = load_image(req.get("image_s3")).convert("L")
+    W, H = gray.size
+    t1 = time.time()
+    out = []
+    for c in crops:
+        x0, y0, x1, y1 = c["box"]
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+        if x1 <= x0 or y1 <= y0:
+            raise BadRequest(f"crops[{c['id']}].box is outside the page")
+        k = float(c["scale"])
+        img = gray.crop((round(x0), round(y0), round(x1), round(y1)))
+        img = img.resize((max(1, round(img.width * k)), max(1, round(img.height * k))), Image.LANCZOS)
+        buf = io.BytesIO(); img.save(buf, "PNG")
+        out.append(dict(id=c["id"], s3=write_bytes(f"{stem}/{c['id']}", "png", buf.getvalue(), "image/png"),
+                        box=[x0, y0, x1, y1], scale=k, size=list(img.size)))
+    del gray
+    gc.collect()
+    return dict(crops=out, size=[W, H], build=BUILD,
+                timing_ms=dict(read=round((t1 - t0) * 1000), crops=round((time.time() - t1) * 1000)))
+
+
+GRAPH_MODES = ("graph", "crops")
+
+
 def run_ocr_api(req):
-    """The ocr function's entry: OCR modes ("page", "regions") or the prepare modes ("pages", "prepare").
-    Logs one line per call (mode, status, duration; never drawing text) so the modes can be told apart in the logs."""
+    """The ocr function's entry: OCR modes ("page", "regions"), the prepare modes ("pages", "prepare") or the graph
+    modes ("graph", "crops"). Logs one line per call (mode, status, duration; never drawing text) so the modes can be
+    told apart in the logs."""
     mode, t0, status = req.get("mode", "page"), time.time(), "ok"
     try:
+        if mode in GRAPH_MODES:
+            import cv2
+
+            cv2.setNumThreads(int(os.environ.get("PID_CV_THREADS", cpus())))
+            return run_graph(req) if mode == "graph" else run_crops(req)
         return run_prepare_api(req) if mode in PREPARE_MODES else run_ocr(req)
     except BadRequest as e:
         status = e.status
@@ -567,7 +758,7 @@ def run_ocr_api(req):
         status = 500
         raise
     finally:
-        print(json.dumps(dict(event="call", mode=mode if mode in PREPARE_MODES + ("page", "regions") else "invalid",
+        print(json.dumps(dict(event="call", mode=mode if mode in PREPARE_MODES + GRAPH_MODES + ("page", "regions") else "invalid",
                               status=status, ms=round((time.time() - t0) * 1000))), flush=True)
 
 

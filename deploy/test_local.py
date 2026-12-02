@@ -108,6 +108,39 @@ def check_prepare(pdf, page):
     return ok
 
 
+def check_graph(pdf, page, uri, frags, bubbles):
+    """The graph and crops modes on the sample page, from the OCR and detect results above; a smoke test in the image
+    (deploy/test_graph.py checks both against the pipeline on bench sheets)."""
+    ok = True
+    t = time.time()
+    g, _ = call(handler.ocr, dict(mode="graph", pdf_s3=f"file://{pdf}", page=page, rotation=0, image_s3=uri,
+                                  out_key="file:///tmp/graph", sheet="sample",
+                                  frags=[dict(text=f["text"], bbox=[round(float(v)) for v in f["bbox"]]) for f in frags],
+                                  bubbles={f"T-{i}": [round(v) for v in b["bbox"]] for i, b in enumerate(bubbles)}))
+    graph = json.load(open(g["graph_s3"][7:]))
+    good = graph["schema"] == "pidgraph/2" and len(graph["text"]) >= len(frags) // 2 and \
+        sum(1 for k in graph["nodes"] if k.startswith("I:")) == len(bubbles) and "descgen_enriched" in graph["info"]
+    print(f"graph: [{g['lines_from']}] {len(graph['nodes'])} nodes, {len(graph['runs'])} runs, "
+          f"{len(graph.get('relations', []))} relations, {g['bytes'] / 1e6:.2f} MB, {time.time() - t:.1f}s wall, "
+          f"timing {g['timing_ms']} -> {'OK' if good else 'WRONG'}")
+    ok &= good
+    W, H = graph["page_size"]
+    c, _ = call(handler.ocr, dict(mode="crops", image_s3=uri, out_key="file:///tmp/crops",
+                                  crops=[dict(id="a", box=[0, 0, W / 2, H / 2], scale=0.5),
+                                         dict(id="b", box=[W / 4, H / 4, W, H], scale=1.25)]))
+    from PIL import Image
+    good = [Image.open(x["s3"][7:]).size for x in c["crops"]] == [tuple(x["size"]) for x in c["crops"]] and \
+        c["crops"][0]["size"] == [max(1, round(round(W / 2) * 0.5)), max(1, round(round(H / 2) * 0.5))]
+    print(f"crops: {len(c['crops'])} crops -> {'OK' if good else 'WRONG'}")
+    ok &= good
+    for req in (dict(mode="graph", pdf_s3=f"file://{pdf}", page=page, image_s3=uri),
+                dict(mode="crops", image_s3=uri, out_key="file:///tmp/crops", crops=[dict(id="../x", box=[0, 0, 9, 9], scale=1)])):
+        out = handler.ocr(dict(requestContext={}, body=json.dumps(req)))
+        print(f"bad {req['mode']} request: {out['statusCode']}")
+        ok &= out["statusCode"] == 400
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pdf", default="/samples/sample.pdf")
@@ -207,6 +240,7 @@ def main():
     ok &= inside
 
     ok &= check_prepare(args.pdf, args.page)
+    ok &= check_graph(args.pdf, args.page, uri, kept, [bub[i] for i in keep])
 
     # bad request -> 400
     out = handler.detect(
